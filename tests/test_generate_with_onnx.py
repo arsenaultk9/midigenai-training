@@ -1,12 +1,21 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
+import symusic
+from midigenai import tokenizer
+from midigenai.attributes import header_for_score
+from midigenai.sequence_format import Specials
 
 from generate_with_onnx import (
-    continuation_prompt,
+    generate_music,
     generate_with_onnx,
     repeated_ngram_next_tokens,
+    top_k_sampling,
 )
 
 
@@ -38,11 +47,15 @@ class CacheSession:
 
 
 class GenerateWithOnnxTests(unittest.TestCase):
-    def test_continuation_prompt_adds_bos_once(self):
-        tok = SimpleNamespace(vocab={"BOS_None": 1})
-        self.assertEqual(continuation_prompt(tok, [70, 71]), [1, 70, 71])
-        self.assertEqual(continuation_prompt(tok, [1, 70]), [1, 70])
-        self.assertEqual(continuation_prompt(SimpleNamespace(vocab={}), [70]), [70])
+    def test_top_k_includes_ties_at_cutoff_and_samples_by_probability(self):
+        logits = np.array([3.0, 2.0, 2.0, 0.0])
+        with patch("numpy.random.choice", return_value=0) as choice:
+            top_k_sampling(logits, top_k=2, temperature=1.0)
+        probs = choice.call_args.kwargs["p"]
+        self.assertEqual(probs[3], 0)
+        self.assertGreater(probs[1], 0)
+        self.assertAlmostEqual(probs[1], probs[2])
+        self.assertAlmostEqual(probs[0] / probs[1], np.e)
 
     def test_end_token_stops_generation(self):
         session = CacheSession("new", 1)
@@ -52,6 +65,15 @@ class GenerateWithOnnxTests(unittest.TestCase):
         )
         self.assertEqual(generated, [])
         self.assertEqual(session.cache_lengths, [0])
+
+    def test_minimum_length_masks_end_token(self):
+        session = CacheSession("new", 1)
+        generated = generate_with_onnx(
+            session, [3], {"n_layers": 1, "n_heads": 2, "head_dim": 3},
+            4, eos_id=1, min_new_tokens=2,
+        )
+        self.assertEqual(generated, [0, 0])
+        self.assertEqual(session.cache_lengths, [0, 1, 2])
 
     def test_invalid_continuation_tokens_are_not_sampled(self):
         session = CacheSession("new", 1)
@@ -86,6 +108,101 @@ class GenerateWithOnnxTests(unittest.TestCase):
             generate_with_onnx(
                 session, [3], {"n_layers": 1, "n_heads": 2, "head_dim": 3}, 1
             )
+
+    def test_midi_primer_uses_upstream_prompt_and_preserves_tempo(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            tok = tokenizer.build_tokenizer(scheme="v4")
+            tokenizer.save_tokenizer(tok, root / "tokenizer.json")
+            (root / "manifest.json").write_text(json.dumps({
+                "version": "test", "vocab_size": len(tok.vocab),
+                "files": {"cpu": {"file": "model.onnx"}},
+            }))
+            (root / "model.onnx").touch()
+            score = symusic.Score(480)
+            track = symusic.Track()
+            track.notes.append(symusic.Note(time=0, duration=480, pitch=60, velocity=80))
+            score.tracks.append(track)
+            score.tempos.append(symusic.Tempo(time=0, qpm=90))
+            primer = root / "primer.mid"
+            score.dump_midi(primer)
+            output = root / "out.mid"
+            session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+            with (
+                patch("generate_with_onnx.rt.get_available_providers", return_value=["CPUExecutionProvider"]),
+                patch("generate_with_onnx.rt.InferenceSession", return_value=session),
+                patch("generate_with_onnx.generate_with_onnx", return_value=[]) as decode,
+            ):
+                generate_music(
+                    str(root), input_midi=str(primer), output_path=str(output),
+                    max_tokens=8, min_new_tokens=4,
+                )
+            sp = Specials.from_tokenizer(tok)
+            primer_score = symusic.Score(str(primer))
+            header = sp.header_ids_for(
+                tok, header_for_score(primer_score, tempo=primer_score.tempos[0].qpm)
+            )
+            self.assertEqual(
+                decode.call_args.kwargs["prompt_ids"],
+                [sp.bos, *header, *tokenizer.encode_midi(tok, primer)],
+            )
+            self.assertEqual(decode.call_args.kwargs["top_k"], 50)
+            self.assertEqual(decode.call_args.kwargs["min_new_tokens"], 4)
+            self.assertAlmostEqual(symusic.Score(str(output)).tempos[0].qpm, 90, places=2)
+
+    def test_default_tempo_overrides_decoder_tempo(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            tok = tokenizer.build_tokenizer(scheme="v4")
+            tokenizer.save_tokenizer(tok, root / "tokenizer.json")
+            (root / "manifest.json").write_text(json.dumps({
+                "version": "test", "vocab_size": len(tok.vocab),
+                "files": {"cpu": {"file": "model.onnx"}},
+            }))
+            (root / "model.onnx").touch()
+            primer_score = symusic.Score(480)
+            primer_score.tempos.append(symusic.Tempo(time=0, qpm=120))
+            primer = root / "primer.mid"
+            primer_score.dump_midi(primer)
+            output = root / "out.mid"
+            decoded_score = symusic.Score(480)
+            decoded_score.tempos.append(symusic.Tempo(time=0, qpm=19))
+
+            class FakeGenerator:
+                tokenizer = SimpleNamespace(decode=lambda _ids: decoded_score)
+
+                @staticmethod
+                def detect_tempo(_path):
+                    return 120.0
+
+                @staticmethod
+                def make_header(_path, tempo):
+                    return []
+
+                @staticmethod
+                def encode_midi_file(_path):
+                    return [3]
+
+                @staticmethod
+                def fit_to_context(prompt, max_tokens):
+                    return prompt, max_tokens
+
+                @staticmethod
+                def generate_ids(*_args, **_kwargs):
+                    return []
+
+            session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+            with (
+                patch("generate_with_onnx.rt.get_available_providers", return_value=["CPUExecutionProvider"]),
+                patch("generate_with_onnx.rt.InferenceSession", return_value=session),
+                patch("generate_with_onnx.Generator", return_value=FakeGenerator()),
+            ):
+                generate_music(
+                    str(root), input_midi=str(primer), output_path=str(output),
+                    max_tokens=8,
+                )
+
+            self.assertAlmostEqual(symusic.Score(str(output)).tempos[0].qpm, 120, places=2)
 
 
 if __name__ == "__main__":

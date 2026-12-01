@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate music using an ONNX model from the models folder.
-
-This script:
-1. Loads an ONNX model and tokenizer from a specified model folder
-2. Creates a random single-note primer (pitch and duration)
-3. Generates a sequence using top-p sampling
-4. Outputs the result as MIDI
+Generate a MIDI continuation using an ONNX model and midigenai's Generator.
 """
 
 import argparse
@@ -18,6 +12,7 @@ import numpy as np
 
 import onnxruntime as rt
 from midigenai import tokenizer
+from midigenai.generate import Generator
 import symusic
 
 
@@ -149,12 +144,15 @@ def top_p_sampling(
     return int(top_p_indices[sampled_idx])
 
 
-def continuation_prompt(tok, prompt_ids: list[int]) -> list[int]:
-    """Prefix the MIDI body with BOS, as in the model's training documents."""
-    bos_id = tokenizer.special_id(tok, "BOS")
-    if bos_id is not None and (not prompt_ids or prompt_ids[0] != bos_id):
-        return [bos_id, *prompt_ids]
-    return list(prompt_ids)
+def top_k_sampling(logits: np.ndarray, top_k: int, temperature: float) -> int:
+    """Sample from the top-k logits, including ties at the cutoff."""
+    scaled = logits.astype(np.float64) / temperature
+    if top_k < len(scaled):
+        cutoff = np.partition(scaled, -top_k)[-top_k]
+        scaled = np.where(scaled >= cutoff, scaled, -np.inf)
+    weights = np.exp(scaled - np.max(scaled))
+    probs = weights / weights.sum()
+    return int(np.random.choice(len(probs), p=probs))
 
 
 def repeated_ngram_next_tokens(tokens: list[int], size: int) -> set[int]:
@@ -174,12 +172,14 @@ def generate_with_onnx(
     prompt_ids: list[int],
     config: dict,
     max_tokens: int,
-    top_p: float = 0.9,
+    top_p: float | None = None,
     temperature: float = 1.0,
     seed: int | None = None,
     eos_id: int | None = None,
     ban_ids: list[int] | None = None,
     no_repeat_ngram_size: int = 0,
+    top_k: int = 50,
+    min_new_tokens: int = 0,
 ) -> list[int]:
     """
     Generate tokens using an ONNX model session with KV cache support.
@@ -189,18 +189,30 @@ def generate_with_onnx(
         prompt_ids: Initial token sequence
         config: Model configuration from manifest.json
         max_tokens: Maximum tokens to generate
-        top_p: Top-p sampling parameter
+        top_p: Nucleus sampling threshold, or None to use top-k
         temperature: Sampling temperature
         seed: Random seed
         eos_id: Stop when this token is sampled, without including it
         ban_ids: Token IDs that are invalid in a continuation
         no_repeat_ngram_size: Forbid repeated token sequences of this size (0 disables)
+        top_k: Number of top candidates for top-k sampling
+        min_new_tokens: Mask EOS for this many generated tokens
     
     Returns:
         List of generated token IDs
     """
     if no_repeat_ngram_size < 0 or no_repeat_ngram_size == 1:
         raise ValueError("no_repeat_ngram_size must be 0 or at least 2")
+    if top_k < 1:
+        raise ValueError("top_k must be at least 1")
+    if top_p is not None and not 0 < top_p <= 1:
+        raise ValueError("top_p must be greater than 0 and at most 1")
+    if not np.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and greater than 0")
+    if min_new_tokens < 0:
+        raise ValueError("min_new_tokens must be non-negative")
+    if seed is not None:
+        np.random.seed(seed)
     generated = []
     
     # Get model info
@@ -261,6 +273,8 @@ def generate_with_onnx(
             last_logits = logits[0, -1, :]
         
         banned = set(ban_ids or [])
+        if eos_id is not None and step < min_new_tokens:
+            banned.add(eos_id)
         if no_repeat_ngram_size:
             banned.update(
                 repeated_ngram_next_tokens(prompt_ids + generated, no_repeat_ngram_size)
@@ -268,11 +282,13 @@ def generate_with_onnx(
         if banned:
             last_logits = last_logits.copy()
             last_logits[list(banned)] = -np.inf
-            if not np.isfinite(last_logits).any():
-                raise ValueError("No valid tokens remain after applying sampling restrictions")
+        if not np.isfinite(last_logits).any():
+            raise ValueError("No valid tokens remain after applying sampling restrictions")
 
-        # Sample next token using top-p
-        next_token = top_p_sampling(last_logits, top_p=top_p, temperature=temperature)
+        if top_p is None:
+            next_token = top_k_sampling(last_logits, top_k=top_k, temperature=temperature)
+        else:
+            next_token = top_p_sampling(last_logits, top_p=top_p, temperature=temperature)
         if next_token == eos_id:
             print(f"  End-of-sequence token sampled after {len(generated)} tokens")
             break
@@ -304,33 +320,41 @@ def generate_music(
     tokenizer_path: str | None = None,
     output_path: str = "generated.mid",
     max_tokens: int = 512,
-    top_p: float = 0.9,
+    top_p: float | None = None,
     temperature: float = 1.0,
     seed: int | None = None,
     min_pitch: int = 36,
     max_pitch: int = 84,
     prefer_gpu: bool = True,
     no_repeat_ngram_size: int = 0,
+    top_k: int = 50,
+    min_new_tokens: int = 0,
+    input_midi: str | None = None,
 ) -> None:
     """
-    Generate music using an ONNX model and top-p sampling.
+    Generate music using an ONNX model.
     
     Args:
         model_path: Path to the model folder containing ONNX files and manifest
         tokenizer_path: Path to tokenizer.json (auto-detected if not provided)
         output_path: Output MIDI file path
         max_tokens: Maximum number of tokens to generate
-        top_p: Top-p (nucleus) sampling parameter (0.0 to 1.0)
+        top_p: Nucleus sampling threshold, or None to use top-k
         temperature: Sampling temperature
         seed: Random seed for reproducibility
         min_pitch: Minimum MIDI pitch for primer note
         max_pitch: Maximum MIDI pitch for primer note
         prefer_gpu: Prefer GPU model if available
         no_repeat_ngram_size: Forbid repeated token sequences of this size (0 disables)
+        top_k: Number of top candidates for top-k sampling
+        min_new_tokens: Mask EOS for this many generated tokens
+        input_midi: Optional MIDI primer; defaults to a random note
     """
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
+    if max_tokens < 0:
+        raise ValueError("max_tokens must be non-negative")
     
     model_path = Path(model_path)
     if not model_path.is_dir():
@@ -390,59 +414,81 @@ def generate_music(
     session = rt.InferenceSession(str(onnx_model_path), sess_options, providers=providers)
     print(f"Using execution provider: {session.get_providers()}")
     
-    # Create random single-note primer
-    print(f"Creating random note primer (pitch range: {min_pitch}-{max_pitch})...")
-    primer_score = create_random_note_primer(
-        min_pitch=min_pitch,
-        max_pitch=max_pitch,
+    def decode(spec: dict) -> list[int]:
+        return generate_with_onnx(
+            session=session,
+            prompt_ids=spec["prompt"],
+            config=config,
+            max_tokens=spec["max_new_tokens"],
+            top_p=top_p,
+            temperature=spec["temperature"],
+            eos_id=spec["eos_id"],
+            ban_ids=spec["ban_ids"],
+            no_repeat_ngram_size=no_repeat_ngram_size,
+            top_k=spec["top_k"],
+            min_new_tokens=spec["min_new_tokens"],
+        )
+
+    generator = Generator(
+        checkpoint_path=None, tokenizer_path=tokenizer_path,
+        backend="remote", decode=decode,
     )
-    
-    # Save primer temporarily and encode it
-    with tempfile.TemporaryDirectory() as temp_dir:
-        primer_temp_path = Path(temp_dir) / "primer.mid"
-        primer_score.dump_midi(str(primer_temp_path))
-        print("Encoding primer...")
-        prompt_ids = tokenizer.encode_midi(tok, primer_temp_path)
+
+    def prepare_primer(path: Path) -> tuple[list[int], list[int], float]:
+        tempo = generator.detect_tempo(path)
+        header = generator.make_header(path, tempo=tempo)
+        return generator.encode_midi_file(path), header, tempo
+
+    if input_midi is not None:
+        print(f"Encoding MIDI primer: {input_midi}")
+        prompt_ids, header, tempo = prepare_primer(Path(input_midi))
+    else:
+        print(f"Creating random note primer (pitch range: {min_pitch}-{max_pitch})...")
+        primer_score = create_random_note_primer(min_pitch=min_pitch, max_pitch=max_pitch)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            primer_temp_path = Path(temp_dir) / "primer.mid"
+            primer_score.dump_midi(str(primer_temp_path))
+            print("Encoding primer...")
+            prompt_ids, header, tempo = prepare_primer(primer_temp_path)
+    if not prompt_ids:
+        raise ValueError("MIDI primer encoded to an empty token sequence")
     print(f"Primer encoded: {len(prompt_ids)} tokens")
     print(f"First 10 prompt tokens: {prompt_ids[:10]}")
-    model_prompt = continuation_prompt(tok, prompt_ids)
-    eos_id = tokenizer.special_id(tok, "EOS")
-    ban_ids = []
-    if tokenizer.is_v4(tok):
-        ban_ids = [
-            token_id
-            for name in ("BOS", "SEP", "MASK")
-            if (token_id := tokenizer.special_id(tok, name)) is not None
-        ]
+    full_prompt = [*header, *prompt_ids]
+    prompt, fitted_max_tokens = generator.fit_to_context(full_prompt, max_tokens)
+    if len(prompt) < len(full_prompt) or fitted_max_tokens < max_tokens:
+        print(
+            f"Context limit: using {len(prompt)} of {len(full_prompt)} prompt tokens "
+            f"and generating at most {fitted_max_tokens} tokens."
+        )
+    max_tokens = fitted_max_tokens
     
-    # Generate using top-p sampling
+    sampling = f"top_p={top_p}" if top_p is not None else f"top_k={top_k}"
     print(
-        f"Generating {max_tokens} tokens with top_p={top_p}, "
+        f"Generating up to {max_tokens} tokens with {sampling}, "
         f"temperature={temperature}..."
     )
-    
-    generated_ids = generate_with_onnx(
-        session=session,
-        prompt_ids=model_prompt,
-        config=config,
-        max_tokens=max_tokens,
-        top_p=top_p,
+
+    generated_ids = list(generator.generate_ids(
+        prompt,
+        max_new_tokens=max_tokens,
         temperature=temperature,
+        top_k=top_k,
+        min_new_tokens=min_new_tokens,
         seed=seed,
-        eos_id=eos_id,
-        ban_ids=ban_ids,
-        no_repeat_ngram_size=no_repeat_ngram_size,
-    )
+    ))
     
     print(f"Generated {len(generated_ids)} tokens")
     
     # Combine prompt and generated tokens
-    all_ids = prompt_ids + generated_ids
+    all_ids = prompt + generated_ids
     
     # Decode to MIDI
     output_path = Path(output_path)
     print(f"Decoding to MIDI: {output_path}")
-    tokenizer.decode_to_midi(tok, all_ids, output_path)
+    score = generator.tokenizer.decode(all_ids)
+    score.tempos = [symusic.Tempo(time=0, qpm=tempo)]
+    score.dump_midi(output_path)
     
     print(f"✓ Generation complete! Output: {output_path}")
     
@@ -486,12 +532,19 @@ def main():
         default=512,
         help="Maximum tokens to generate (default: 512)",
     )
-    parser.add_argument(
+    sampling_group = parser.add_mutually_exclusive_group()
+    sampling_group.add_argument(
         "-p",
         "--top-p",
         type=float,
-        default=0.9,
-        help="Top-p sampling parameter (default: 0.9)",
+        default=None,
+        help="Use top-p sampling instead of top-k (e.g. 0.9)",
+    )
+    sampling_group.add_argument(
+        "--top-k",
+        type=int,
+        default=50,
+        help="Top-k sampling parameter (default: 50)",
     )
     parser.add_argument(
         "--temperature",
@@ -529,6 +582,18 @@ def main():
         default=0,
         help="Forbid repeated token sequences of this size (0 disables; minimum 2)",
     )
+    parser.add_argument(
+        "--min-new-tokens",
+        type=int,
+        default=0,
+        help="Minimum tokens before EOS is allowed (default: 0)",
+    )
+    parser.add_argument(
+        "--input-midi",
+        type=str,
+        default=None,
+        help="MIDI file to continue (default: random single note)",
+    )
     
     args = parser.parse_args()
     
@@ -544,6 +609,9 @@ def main():
         max_pitch=args.max_pitch,
         prefer_gpu=not args.cpu,
         no_repeat_ngram_size=args.no_repeat_ngram_size,
+        top_k=args.top_k,
+        min_new_tokens=args.min_new_tokens,
+        input_midi=args.input_midi,
     )
 
 

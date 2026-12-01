@@ -10,8 +10,8 @@ python generate_with_onnx.py models/orchestral-scratch
 
 This will generate a MIDI file with:
 - Random single-note primer (C2-C6 pitch range)
-- 512 generated tokens
-- Top-p sampling (p=0.9)
+- Up to 512 generated tokens
+- Top-k sampling (k=50)
 - Saved to `generated.mid`
 
 ## Common Commands
@@ -29,6 +29,11 @@ python generate_with_onnx.py models/orchestral-scratch -o my_song.mid
 ### Reproducible Results
 ```bash
 python generate_with_onnx.py models/orchestral-scratch --seed 42
+```
+
+### Continue an Existing MIDI
+```bash
+python generate_with_onnx.py models/generic --input-midi riff.mid --min-new-tokens 256
 ```
 
 ### Quick 10-token Test
@@ -57,7 +62,7 @@ python generate_with_onnx.py --help
 1. **Load Model**: Reads ONNX decoder from models folder
 2. **Random Primer**: Creates a random single note to seed generation
 3. **Encode**: Converts MIDI primer to tokens using midigenai tokenizer
-4. **Generate**: Produces new tokens using top-p sampling
+4. **Generate**: Produces new tokens using top-k sampling (or optional top-p)
 5. **Decode**: Converts tokens back to MIDI
 6. **Save**: Writes generated.mid
 

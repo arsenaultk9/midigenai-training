@@ -1,17 +1,17 @@
 # ONNX Model Music Generation
 
-This guide explains how to use the `generate_with_onnx.py` script to generate music from trained ONNX models using the midigenai tokenizer and top-p sampling.
+This guide explains how to generate MIDI continuations with an ONNX model and the midigenai tokenizer.
 
 ## Overview
 
 The script performs the following steps:
 
 1. **Loads an ONNX model** from the models folder (e.g., `models/orchestral-scratch/`)
-2. **Creates a random single-note primer** using symusic with:
+2. **Loads a MIDI primer** or creates a random single-note primer using symusic with:
    - Random pitch (configurable range, default: C2-C6)
    - Random duration (configurable range, default: 0.25-2.0 beats)
 3. **Encodes the primer** using the midigenai tokenizer
-4. **Generates a sequence** using top-p (nucleus) sampling
+4. **Generates a continuation** using the upstream prompt format and top-k sampling
 5. **Decodes to MIDI** using the midigenai tokenizer
 6. **Outputs the result** as a MIDI file
 
@@ -42,7 +42,7 @@ python generate_with_onnx.py models/generic
 
 This will:
 - Use the GPU model when the CUDA provider is available, otherwise the CPU model (int8 quantized)
-- Generate up to 512 tokens with top-p=0.9 and temperature=1.0 (stopping at EOS)
+- Generate up to 512 tokens with top-k=50 and temperature=1.0 (stopping at EOS)
 - Save output to `generated.mid`
 - Use a random seed each time
 
@@ -51,6 +51,18 @@ This will:
 ```bash
 python generate_with_onnx.py models/orchestral-scratch -o my_generation.mid
 ```
+
+### Continue a MIDI File
+
+A longer musical primer provides more context than a single random note:
+
+```bash
+python generate_with_onnx.py models/generic --input-midi riff.mid --min-new-tokens 256
+```
+
+The output includes the primer and its continuation, at the primer's first
+tempo (120 BPM if absent). The primer may be truncated to fit the model context.
+`--min-new-tokens` prevents the model from ending immediately after the primer.
 
 ### Generate with Reproducible Results
 
@@ -90,7 +102,16 @@ python generate_with_onnx.py models/generic --no-repeat-ngram-size 12
 This is disabled by default. It blocks exact token sequences, not repeated
 musical phrases expressed with different tokens, and may change musical structure.
 
-**Top-p Sampling (Nucleus Sampling)**
+**Top-k Sampling (Default)**
+
+The upstream generator samples from the 50 highest-scoring tokens by default.
+Change the cutoff with `--top-k`, or select top-p instead:
+
+```bash
+python generate_with_onnx.py models/generic --top-k 50
+```
+
+**Top-p Sampling (Nucleus Sampling, Optional)**
 
 Top-p controls diversity. Lower values = more conservative, higher values = more diverse:
 
@@ -98,7 +119,7 @@ Top-p controls diversity. Lower values = more conservative, higher values = more
 # Conservative (more predictable)
 python generate_with_onnx.py models/orchestral-scratch -p 0.7
 
-# Balanced (default)
+# Balanced
 python generate_with_onnx.py models/orchestral-scratch -p 0.9
 
 # Diverse (more creative)
@@ -204,10 +225,11 @@ python generate_with_onnx.py models/orchestral-scratch \
 
 ```
 usage: generate_with_onnx.py [-h] [--tokenizer-path TOKENIZER_PATH]
-                             [-o OUTPUT] [-t TOKENS] [-p TOP_P]
+                             [-o OUTPUT] [-t TOKENS] [-p TOP_P | --top-k TOP_K]
                              [--temperature TEMPERATURE] [-s SEED]
                              [--min-pitch MIN_PITCH] [--max-pitch MAX_PITCH]
                              [--cpu] [--no-repeat-ngram-size NO_REPEAT_NGRAM_SIZE]
+                             [--min-new-tokens MIN_NEW_TOKENS] [--input-midi INPUT_MIDI]
                              model_path
 
 positional arguments:
@@ -218,7 +240,8 @@ options:
                         Path to tokenizer.json (auto-detected if not provided)
   -o, --output OUTPUT   Output MIDI file path (default: generated.mid)
   -t, --tokens TOKENS   Maximum tokens to generate (default: 512)
-  -p, --top-p TOP_P     Top-p sampling parameter (default: 0.9)
+  -p, --top-p TOP_P     Use top-p sampling instead of top-k (e.g. 0.9)
+  --top-k TOP_K         Top-k sampling parameter (default: 50)
   --temperature TEMPERATURE
                         Sampling temperature (default: 1.0)
   -s, --seed SEED       Random seed for reproducibility (optional)
@@ -227,6 +250,10 @@ options:
   --cpu                 Prefer CPU model over GPU
   --no-repeat-ngram-size NO_REPEAT_NGRAM_SIZE
                         Forbid repeated token sequences of this size (0 disables; minimum 2)
+  --min-new-tokens MIN_NEW_TOKENS
+                        Minimum tokens before EOS is allowed (default: 0)
+  --input-midi INPUT_MIDI
+                        MIDI file to continue (default: random single note)
 ```
 
 ## Technical Details
@@ -245,15 +272,16 @@ The script selects the model based on the available ONNX Runtime execution provi
 Top-p (nucleus) sampling works by:
 1. Sorting tokens by probability
 2. Selecting the top tokens whose cumulative probability exceeds `top_p`
-3. Sampling uniformly from this subset
+3. Sampling from this subset according to its renormalized probabilities
 
 This avoids generating low-probability tokens while maintaining diversity.
 
 ### Token Encoding/Decoding
 
-Tokens are encoded/decoded using the midigenai tokenizer, which represents music as a sequence of discrete tokens. The primer is converted to MIDI, encoded to tokens, used as context, and the generated tokens are decoded back to MIDI.
-The model prompt includes the beginning-of-sequence token; generation stops at
-the end-of-sequence token, and v4 continuation-only special tokens are masked.
+Tokens are encoded/decoded using the midigenai tokenizer. The upstream
+`Generator` adds the beginning-of-sequence and MIDI attribute header, fits
+the context and postprocesses the continuation. Generation stops at EOS, and
+v4 continuation-only special tokens are masked.
 
 ## Troubleshooting
 
@@ -290,6 +318,9 @@ Generation quality depends on:
 4. Number of tokens generated
 
 Experiment with different seeds and parameters to find what works best for your use case.
+The model itself may repeat a primer even when using the upstream generator;
+sampling settings and a longer primer can change the result, but cannot
+guarantee variation.
 
 ## See Also
 
