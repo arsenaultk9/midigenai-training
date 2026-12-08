@@ -19,7 +19,7 @@ Hugging Face for a new run. See [TRAINING.md](./TRAINING.md) for more options.
 Export a run's final checkpoint to browser-ready ONNX models:
 
 ```bash
-./export_onnx.sh runs/orchestral-scratch
+./export_onnx.sh runs/orchestral
 ```
 
 This writes `models/orchestral-scratch/` with the ONNX decoders and

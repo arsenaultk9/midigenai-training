@@ -53,12 +53,12 @@ To train without a checkpoint:
 Pass additional local trainer options after `--`:
 
 ```bash
-./train.sh --run-name orchestral-v5 --resume -- \
-  --max-steps 20000 \
+./train.sh --run-name ukdrill --resume -- \
+  --max-steps 500 \
   --batch-size 8 \
   --grad-accum 4 \
   --block-size 128 \
-  --save-interval 500
+  --save-interval 100
 ```
 
 Use another local checkpoint with:

@@ -37,7 +37,7 @@ in `models/generic/`. A tokenizer from a different training run may be incompati
 ### Generate with Default Settings
 
 ```bash
-python generate_with_onnx.py models/generic
+python generate_with_onnx.py models/orchestral
 ```
 
 This will:
